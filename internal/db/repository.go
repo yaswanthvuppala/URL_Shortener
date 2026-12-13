@@ -84,6 +84,65 @@ func (r *Repository) IncrementClicks(ctx context.Context, shortCode string) erro
 	return nil
 }
 
+// BatchIncrementClicks persists accumulated click deltas for multiple short codes.
+func (r *Repository) BatchIncrementClicks(ctx context.Context, deltas map[string]int64) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+
+	codes := make([]string, 0, len(deltas))
+	counts := make([]int64, 0, len(deltas))
+	for code, delta := range deltas {
+		if delta > 0 {
+			codes = append(codes, code)
+			counts = append(counts, delta)
+		}
+	}
+	if len(codes) == 0 {
+		return nil
+	}
+
+	if r.isPostgres {
+		const query = `
+UPDATE url_mappings AS u
+SET clicks = u.clicks + v.delta
+FROM (
+    SELECT UNNEST($1::text[]) AS short_code,
+           UNNEST($2::bigint[]) AS delta
+) AS v
+WHERE u.short_code = v.short_code`
+		if _, err := r.db.ExecContext(ctx, query, codes, counts); err != nil {
+			return fmt.Errorf("failed to batch increment clicks: %w", err)
+		}
+		return nil
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin batch click tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	stmt, err := tx.PrepareContext(ctx, "UPDATE url_mappings SET clicks = clicks + ? WHERE short_code = ?")
+	if err != nil {
+		return fmt.Errorf("failed to prepare batch click stmt: %w", err)
+	}
+	defer stmt.Close()
+
+	for i := range codes {
+		if _, err := stmt.ExecContext(ctx, counts[i], codes[i]); err != nil {
+			return fmt.Errorf("failed updating clicks for %s: %w", codes[i], err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed committing batch click tx: %w", err)
+	}
+	return nil
+}
+
 // ShortCodeExists checks whether a short code already exists in the database.
 func (r *Repository) ShortCodeExists(ctx context.Context, shortCode string) (bool, error) {
 	query := r.rebind("SELECT 1 FROM url_mappings WHERE short_code = ? LIMIT 1")

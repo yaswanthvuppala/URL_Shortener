@@ -1,6 +1,8 @@
 # Build Stage
 FROM golang:1.24-alpine AS builder
 
+ENV GOTOOLCHAIN=auto
+
 WORKDIR /app
 
 # Download dependencies
@@ -29,7 +31,7 @@ RUN mkdir -p /app/data
 # Default environment configuration
 ENV PORT=8000 \
     BASE_URL=http://localhost:8000 \
-    DATABASE_URL=sqlite:///./data/url_shortener.db \
+    DATABASE_URL=postgres://postgres:postgres@localhost:5432/url_shortener?sslmode=disable \
     REDIS_URL=redis://localhost:6379
 
 EXPOSE 8000

@@ -21,8 +21,8 @@ func Load() *Config {
 
 	port := getEnv("PORT", "8000")
 	baseURL := getEnv("BASE_URL", "http://localhost:8000")
-	databaseURL := getEnv("DATABASE_URL", "sqlite:///./url_shortener.db")
-	redisURL := getEnv("REDIS_URL", "redis://localhost:6379")
+	databaseURL := getEnv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/url_shortener?sslmode=disable")
+	redisURL := resolveRedisURL()
 
 	// Ensure postgres:// is rewritten to postgresql:// if present
 	if strings.HasPrefix(databaseURL, "postgres://") {
@@ -47,6 +47,21 @@ func getEnv(key, fallback string) string {
 		return val
 	}
 	return fallback
+}
+
+// resolveRedisURL checks REDIS_URL first, then falls back to REDIS_ADDR (e.g. "redis:6379"),
+// and finally defaults to "redis://localhost:6379".
+func resolveRedisURL() string {
+	if val := strings.TrimSpace(os.Getenv("REDIS_URL")); val != "" {
+		return val
+	}
+	if addr := strings.TrimSpace(os.Getenv("REDIS_ADDR")); addr != "" {
+		if strings.HasPrefix(addr, "redis://") || strings.HasPrefix(addr, "rediss://") {
+			return addr
+		}
+		return "redis://" + addr
+	}
+	return "redis://localhost:6379"
 }
 
 // loadDotEnv loads key=value pairs from the given file into environment variables

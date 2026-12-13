@@ -1,19 +1,19 @@
-version: '3.8'
-
 services:
-  app:
-    build: .
-    ports:
-      - "8000:8000"
+  postgres:
+    image: postgres:17-alpine
     environment:
-      - PORT=8000
-      - BASE_URL=http://localhost:8000
-      - DATABASE_URL=sqlite:///./data/url_shortener.db
-      - REDIS_URL=redis://redis:6379
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=url_shortener
+    ports:
+      - "${POSTGRES_PORT:-5434}:5432"
     volumes:
-      - app-data:/app/data
-    depends_on:
-      - redis
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d url_shortener"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: always
 
   redis:
@@ -22,5 +22,22 @@ services:
       - "6379:6379"
     restart: always
 
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - BASE_URL=http://localhost:8000
+      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/url_shortener?sslmode=disable
+      - REDIS_URL=redis://redis:6379
+      - REDIS_ADDR=redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: always
+
 volumes:
-  app-data:
+  pgdata:

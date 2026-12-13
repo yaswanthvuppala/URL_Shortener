@@ -129,3 +129,34 @@ func TestPostgresRebind(t *testing.T) {
 		t.Errorf("expected %s, got %s", query, gotSQLite)
 	}
 }
+
+func TestBatchIncrementClicks(t *testing.T) {
+	d, repo := setupTestDB(t)
+	defer d.Close()
+
+	ctx := context.Background()
+	if err := repo.CreateURL(ctx, "batch1", "https://example.com/1"); err != nil {
+		t.Fatalf("CreateURL batch1 failed: %v", err)
+	}
+	if err := repo.CreateURL(ctx, "batch2", "https://example.com/2"); err != nil {
+		t.Fatalf("CreateURL batch2 failed: %v", err)
+	}
+
+	err := repo.BatchIncrementClicks(ctx, map[string]int64{
+		"batch1": 7,
+		"batch2": 13,
+		"ignore": 0,
+	})
+	if err != nil {
+		t.Fatalf("BatchIncrementClicks failed: %v", err)
+	}
+
+	m1, err := repo.GetByShortCode(ctx, "batch1")
+	if err != nil || m1.Clicks != 7 {
+		t.Fatalf("expected batch1 clicks=7, got %+v (err=%v)", m1, err)
+	}
+	m2, err := repo.GetByShortCode(ctx, "batch2")
+	if err != nil || m2.Clicks != 13 {
+		t.Fatalf("expected batch2 clicks=13, got %+v (err=%v)", m2, err)
+	}
+}

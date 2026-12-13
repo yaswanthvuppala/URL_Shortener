@@ -18,6 +18,16 @@ func TestNilRedisCache(t *testing.T) {
 	// Should not panic
 	c.Set(ctx, "testkey", "val", time.Hour)
 
+	if err := c.IncrClicksBatch(ctx, map[string]int64{"abc": 2}); err != ErrCacheUnavailable {
+		t.Errorf("expected ErrCacheUnavailable, got %v", err)
+	}
+	if delta := c.GetClickDelta(ctx, "abc"); delta != 0 {
+		t.Errorf("expected 0 click delta from nil client, got %d", delta)
+	}
+	if deltas, err := c.DrainClickDeltas(ctx); err != nil || deltas != nil {
+		t.Errorf("expected nil deltas and nil err from nil client, got deltas=%v err=%v", deltas, err)
+	}
+
 	if err := c.Close(); err != nil {
 		t.Errorf("unexpected error on close: %v", err)
 	}

@@ -12,6 +12,7 @@ func TestConfigDefaults(t *testing.T) {
 	os.Unsetenv("BASE_URL")
 	os.Unsetenv("DATABASE_URL")
 	os.Unsetenv("REDIS_URL")
+	os.Unsetenv("REDIS_ADDR")
 
 	cfg := Load()
 
@@ -21,11 +22,23 @@ func TestConfigDefaults(t *testing.T) {
 	if cfg.BaseURL != "http://localhost:8000" {
 		t.Errorf("expected BaseURL http://localhost:8000, got %s", cfg.BaseURL)
 	}
-	if cfg.DatabaseURL != "sqlite:///./url_shortener.db" {
-		t.Errorf("expected DatabaseURL sqlite:///./url_shortener.db, got %s", cfg.DatabaseURL)
+	expectedDefaultDB := "postgresql://postgres:postgres@localhost:5432/url_shortener?sslmode=disable"
+	if cfg.DatabaseURL != expectedDefaultDB {
+		t.Errorf("expected DatabaseURL %s, got %s", expectedDefaultDB, cfg.DatabaseURL)
 	}
 	if cfg.RedisURL != "redis://localhost:6379" {
 		t.Errorf("expected RedisURL redis://localhost:6379, got %s", cfg.RedisURL)
+	}
+}
+
+func TestRedisAddrFallback(t *testing.T) {
+	os.Unsetenv("REDIS_URL")
+	os.Setenv("REDIS_ADDR", "redis:6379")
+	defer os.Unsetenv("REDIS_ADDR")
+
+	cfg := Load()
+	if cfg.RedisURL != "redis://redis:6379" {
+		t.Errorf("expected RedisURL redis://redis:6379, got %s", cfg.RedisURL)
 	}
 }
 

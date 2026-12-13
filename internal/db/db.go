@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
@@ -27,7 +27,7 @@ func Connect(databaseURL string) (*Database, error) {
 
 	trimmed := strings.TrimSpace(databaseURL)
 	if strings.HasPrefix(trimmed, "postgres://") || strings.HasPrefix(trimmed, "postgresql://") {
-		driverName = "postgres"
+		driverName = "pgx"
 		dsn = trimmed
 		isPostgres = true
 	} else {
@@ -56,7 +56,12 @@ func Connect(databaseURL string) (*Database, error) {
 	}
 
 	// Connection pool tuning
-	if !isPostgres && dsn == ":memory:" {
+	if isPostgres {
+		sqlDB.SetMaxOpenConns(25)
+		sqlDB.SetMaxIdleConns(25)
+		sqlDB.SetConnMaxLifetime(5 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(2 * time.Minute)
+	} else if dsn == ":memory:" {
 		sqlDB.SetMaxOpenConns(1)
 	} else {
 		sqlDB.SetMaxOpenConns(25)
@@ -91,13 +96,12 @@ func AutoMigrate(d *Database) error {
 	if d.IsPostgres {
 		createTableSQL = `
 CREATE TABLE IF NOT EXISTS url_mappings (
-    id SERIAL PRIMARY KEY,
-    short_code VARCHAR(10) UNIQUE NOT NULL,
+    id BIGSERIAL PRIMARY KEY,
+    short_code VARCHAR(16) UNIQUE NOT NULL,
     long_url TEXT NOT NULL,
-    clicks INTEGER DEFAULT 0,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    clicks BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_short_code ON url_mappings(short_code);
 `
 	} else {
 		createTableSQL = `

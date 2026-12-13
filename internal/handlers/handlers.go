@@ -10,7 +10,10 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/yaswanthvuppala/url-shortener/internal/cache"
 	"github.com/yaswanthvuppala/url-shortener/internal/models"
@@ -21,24 +24,30 @@ type URLRepository interface {
 	CreateURL(ctx context.Context, shortCode, longURL string) error
 	GetByShortCode(ctx context.Context, shortCode string) (*models.URLMapping, error)
 	IncrementClicks(ctx context.Context, shortCode string) error
+	BatchIncrementClicks(ctx context.Context, deltas map[string]int64) error
 	ShortCodeExists(ctx context.Context, shortCode string) (bool, error)
 }
 
 // Handler contains all HTTP handler dependencies.
 type Handler struct {
-	repo     URLRepository
-	cache    cache.Cacher
-	baseURL  string
-	staticFS fs.FS
+	repo          URLRepository
+	cache         cache.Cacher
+	baseURL       string
+	staticFS      fs.FS
+	sfGroup       singleflight.Group
+	clickMu       sync.Mutex
+	pendingClicks map[string]int64
+	flushMu       sync.Mutex
 }
 
 // NewHandler creates a new Handler instance.
 func NewHandler(repo URLRepository, c cache.Cacher, baseURL string, staticFS fs.FS) *Handler {
 	return &Handler{
-		repo:     repo,
-		cache:    c,
-		baseURL:  strings.TrimRight(baseURL, "/"),
-		staticFS: staticFS,
+		repo:          repo,
+		cache:         c,
+		baseURL:       strings.TrimRight(baseURL, "/"),
+		staticFS:      staticFS,
+		pendingClicks: make(map[string]int64),
 	}
 }
 
@@ -176,15 +185,33 @@ func (h *Handler) RedirectToLongURL(w http.ResponseWriter, r *http.Request) {
 	// 1. Try cache lookup first (Cache Hit)
 	if h.cache != nil {
 		if cachedURL, hit := h.cache.Get(ctx, shortCode); hit && cachedURL != "" {
-			// Increment clicks in DB asynchronously or directly
-			_ = h.repo.IncrementClicks(ctx, shortCode)
+			h.recordClick(shortCode)
 			http.Redirect(w, r, cachedURL, http.StatusTemporaryRedirect)
 			return
 		}
 	}
 
-	// 2. Cache Miss: Query Database
-	mapping, err := h.repo.GetByShortCode(ctx, shortCode)
+	// 2. Cache Miss: Deduplicate DB lookup + cache fill using singleflight
+	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+
+	val, err, _ := h.sfGroup.Do(shortCode, func() (any, error) {
+		if h.cache != nil {
+			if cachedURL, hit := h.cache.Get(lookupCtx, shortCode); hit && cachedURL != "" {
+				return cachedURL, nil
+			}
+		}
+
+		mapping, dbErr := h.repo.GetByShortCode(lookupCtx, shortCode)
+		if dbErr != nil {
+			return "", dbErr
+		}
+
+		if h.cache != nil {
+			h.cache.Set(lookupCtx, shortCode, mapping.LongURL, 24*time.Hour)
+		}
+		return mapping.LongURL, nil
+	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			RespondError(w, http.StatusNotFound, "Short URL not found")
@@ -195,19 +222,14 @@ func (h *Handler) RedirectToLongURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Populate cache with 24-hour TTL
-	if h.cache != nil {
-		h.cache.Set(ctx, shortCode, mapping.LongURL, 24*time.Hour)
-	}
-
-	// Increment clicks
-	_ = h.repo.IncrementClicks(ctx, shortCode)
+	longURL, _ := val.(string)
+	h.recordClick(shortCode)
 
 	// 307 Temporary Redirect
-	http.Redirect(w, r, mapping.LongURL, http.StatusTemporaryRedirect)
+	http.Redirect(w, r, longURL, http.StatusTemporaryRedirect)
 }
 
-// GetAnalytics returns click counts and creation timestamp for a short URL.
+// GetAnalytics returns click counts (persisted DB + unflushed Redis/buffer deltas) and creation timestamp.
 func (h *Handler) GetAnalytics(w http.ResponseWriter, r *http.Request) {
 	shortCode := strings.TrimSpace(r.PathValue("short_code"))
 	if shortCode == "" {
@@ -227,10 +249,135 @@ func (h *Handler) GetAnalytics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	totalClicks := mapping.Clicks + h.pendingClickCount(ctx, shortCode)
+
 	RespondJSON(w, http.StatusOK, models.AnalyticsResponse{
 		ShortCode: mapping.ShortCode,
 		LongURL:   mapping.LongURL,
-		Clicks:    mapping.Clicks,
+		Clicks:    totalClicks,
 		CreatedAt: mapping.CreatedAt,
 	})
+}
+
+func (h *Handler) recordClick(shortCode string) {
+	h.clickMu.Lock()
+	h.pendingClicks[shortCode]++
+	h.clickMu.Unlock()
+}
+
+func (h *Handler) pendingClickCount(ctx context.Context, shortCode string) int64 {
+	h.clickMu.Lock()
+	localDelta := h.pendingClicks[shortCode]
+	h.clickMu.Unlock()
+
+	var redisDelta int64
+	if h.cache != nil {
+		redisDelta = h.cache.GetClickDelta(ctx, shortCode)
+	}
+	return localDelta + redisDelta
+}
+
+func (h *Handler) swapPendingClicks() map[string]int64 {
+	h.clickMu.Lock()
+	defer h.clickMu.Unlock()
+	if len(h.pendingClicks) == 0 {
+		return nil
+	}
+	batch := h.pendingClicks
+	h.pendingClicks = make(map[string]int64)
+	return batch
+}
+
+func (h *Handler) requeueClicks(batch map[string]int64) {
+	if len(batch) == 0 {
+		return
+	}
+	h.clickMu.Lock()
+	for code, delta := range batch {
+		if delta > 0 {
+			h.pendingClicks[code] += delta
+		}
+	}
+	h.clickMu.Unlock()
+}
+
+// flushLocalToCache pipelines locally buffered clicks to Redis, or directly to DB if Redis is unavailable.
+func (h *Handler) flushLocalToCache(ctx context.Context) error {
+	batch := h.swapPendingClicks()
+	if len(batch) == 0 {
+		return nil
+	}
+
+	if h.cache != nil {
+		if err := h.cache.IncrClicksBatch(ctx, batch); err == nil {
+			return nil
+		}
+	}
+
+	if err := h.repo.BatchIncrementClicks(ctx, batch); err != nil {
+		h.requeueClicks(batch)
+		return err
+	}
+	return nil
+}
+
+// FlushClicks flushes buffered clicks to Redis and drains all Redis click deltas into the database.
+func (h *Handler) FlushClicks(ctx context.Context) error {
+	h.flushMu.Lock()
+	defer h.flushMu.Unlock()
+
+	if err := h.flushLocalToCache(ctx); err != nil {
+		return err
+	}
+
+	if h.cache == nil {
+		return nil
+	}
+
+	deltas, err := h.cache.DrainClickDeltas(ctx)
+	if err != nil {
+		return err
+	}
+	if len(deltas) == 0 {
+		return nil
+	}
+
+	if err := h.repo.BatchIncrementClicks(ctx, deltas); err != nil {
+		// Requeue locally so clicks are preserved for the next flush attempt
+		h.requeueClicks(deltas)
+		return err
+	}
+	return nil
+}
+
+// StartClickFlusher runs periodic background click batching (to Redis every 50ms)
+// and drains Redis deltas into the database every dbFlushInterval until ctx is canceled.
+func (h *Handler) StartClickFlusher(ctx context.Context, dbFlushInterval time.Duration) {
+	if dbFlushInterval <= 0 {
+		dbFlushInterval = 5 * time.Second
+	}
+
+	redisTicker := time.NewTicker(50 * time.Millisecond)
+	dbTicker := time.NewTicker(dbFlushInterval)
+	defer redisTicker.Stop()
+	defer dbTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-redisTicker.C:
+			flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if err := h.flushLocalToCache(flushCtx); err != nil {
+				log.Printf("Warning: click cache batch flush error: %v", err)
+			}
+			cancel()
+		case <-dbTicker.C:
+			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := h.FlushClicks(flushCtx); err != nil {
+				log.Printf("Warning: click DB batch flush error: %v", err)
+			}
+			cancel()
+		}
+	}
 }

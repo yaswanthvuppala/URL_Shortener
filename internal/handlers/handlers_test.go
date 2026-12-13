@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -24,6 +25,8 @@ type inMemoryRepo struct {
 	idCounter    int64
 	failInserts  bool
 	alwaysExists bool
+	getCalls     atomic.Int64
+	getDelay     time.Duration
 }
 
 func newInMemoryRepo() *inMemoryRepo {
@@ -56,6 +59,11 @@ func (r *inMemoryRepo) CreateURL(ctx context.Context, shortCode, longURL string)
 }
 
 func (r *inMemoryRepo) GetByShortCode(ctx context.Context, shortCode string) (*models.URLMapping, error) {
+	r.getCalls.Add(1)
+	if r.getDelay > 0 {
+		time.Sleep(r.getDelay)
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -80,6 +88,21 @@ func (r *inMemoryRepo) IncrementClicks(ctx context.Context, shortCode string) er
 	return nil
 }
 
+func (r *inMemoryRepo) BatchIncrementClicks(ctx context.Context, deltas map[string]int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for code, delta := range deltas {
+		if delta <= 0 {
+			continue
+		}
+		if mapping, exists := r.data[code]; exists {
+			mapping.Clicks += delta
+		}
+	}
+	return nil
+}
+
 func (r *inMemoryRepo) ShortCodeExists(ctx context.Context, shortCode string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -94,12 +117,16 @@ func (r *inMemoryRepo) ShortCodeExists(ctx context.Context, shortCode string) (b
 
 // inMemoryCache provides a simple in-memory cache for testing.
 type inMemoryCache struct {
-	mu   sync.Mutex
-	data map[string]string
+	mu     sync.Mutex
+	data   map[string]string
+	clicks map[string]int64
 }
 
 func newInMemoryCache() *inMemoryCache {
-	return &inMemoryCache{data: make(map[string]string)}
+	return &inMemoryCache{
+		data:   make(map[string]string),
+		clicks: make(map[string]int64),
+	}
 }
 
 func (c *inMemoryCache) Get(ctx context.Context, key string) (string, bool) {
@@ -115,11 +142,39 @@ func (c *inMemoryCache) Set(ctx context.Context, key string, value string, ttl t
 	c.data[key] = value
 }
 
+func (c *inMemoryCache) IncrClicksBatch(ctx context.Context, deltas map[string]int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for code, delta := range deltas {
+		if delta > 0 {
+			c.clicks[code] += delta
+		}
+	}
+	return nil
+}
+
+func (c *inMemoryCache) GetClickDelta(ctx context.Context, shortCode string) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.clicks[shortCode]
+}
+
+func (c *inMemoryCache) DrainClickDeltas(ctx context.Context) (map[string]int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.clicks) == 0 {
+		return nil, nil
+	}
+	out := c.clicks
+	c.clicks = make(map[string]int64)
+	return out, nil
+}
+
 func (c *inMemoryCache) Close() error {
 	return nil
 }
 
-func setupTestServer() (http.Handler, *inMemoryRepo, *inMemoryCache) {
+func setupTestHandler() (*Handler, http.Handler, *inMemoryRepo, *inMemoryCache) {
 	repo := newInMemoryRepo()
 	cache := newInMemoryCache()
 	mockFS := fstest.MapFS{
@@ -131,6 +186,11 @@ func setupTestServer() (http.Handler, *inMemoryRepo, *inMemoryCache) {
 	h := NewHandler(repo, cache, "http://testserver:8000", mockFS)
 	mux := h.Routes()
 	handler := Chain(mux, CORS, Logger, Recoverer)
+	return h, handler, repo, cache
+}
+
+func setupTestServer() (http.Handler, *inMemoryRepo, *inMemoryCache) {
+	_, handler, repo, cache := setupTestHandler()
 	return handler, repo, cache
 }
 
@@ -249,7 +309,7 @@ func TestShortenCollisionRetryFailure(t *testing.T) {
 }
 
 func TestRedirectFlow(t *testing.T) {
-	handler, repo, cache := setupTestServer()
+	h, handler, repo, cache := setupTestHandler()
 	ctx := context.Background()
 
 	code := "red001"
@@ -258,7 +318,7 @@ func TestRedirectFlow(t *testing.T) {
 		t.Fatalf("failed setup: %v", err)
 	}
 
-	// First request: Cache Miss -> Populates cache, increments click, redirects 307
+	// First request: Cache Miss -> Populates cache, records click, redirects 307
 	req := httptest.NewRequest(http.MethodGet, "/"+code, nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -276,17 +336,32 @@ func TestRedirectFlow(t *testing.T) {
 		t.Errorf("expected cache to be populated after cache miss")
 	}
 
-	// Second request: Cache Hit -> Increments click, redirects 307
+	// Second request: Cache Hit -> Records click, redirects 307
 	rec2 := httptest.NewRecorder()
 	handler.ServeHTTP(rec2, req)
 	if rec2.Code != http.StatusTemporaryRedirect {
 		t.Errorf("expected status 307 on cache hit, got %d", rec2.Code)
 	}
 
-	// Verify clicks count is now 2
+	// Real-time analytics should see 2 clicks even before FlushClicks
+	reqStats := httptest.NewRequest(http.MethodGet, "/analytics/"+code, nil)
+	recStats := httptest.NewRecorder()
+	handler.ServeHTTP(recStats, reqStats)
+	var statsResp models.AnalyticsResponse
+	if err := json.Unmarshal(recStats.Body.Bytes(), &statsResp); err != nil {
+		t.Fatalf("failed decoding analytics: %v", err)
+	}
+	if statsResp.Clicks != 2 {
+		t.Errorf("expected 2 real-time analytics clicks before flush, got %d", statsResp.Clicks)
+	}
+
+	// Flush clicks to repository and verify DB count is 2
+	if err := h.FlushClicks(ctx); err != nil {
+		t.Fatalf("FlushClicks failed: %v", err)
+	}
 	mapping, _ := repo.GetByShortCode(ctx, code)
 	if mapping.Clicks != 2 {
-		t.Errorf("expected 2 clicks, got %d", mapping.Clicks)
+		t.Errorf("expected 2 flushed clicks in repo, got %d", mapping.Clicks)
 	}
 
 	// Unknown short code -> 404
@@ -345,7 +420,7 @@ func TestAnalyticsEndpoint(t *testing.T) {
 }
 
 func TestConcurrentRedirects(t *testing.T) {
-	handler, repo, _ := setupTestServer()
+	h, handler, repo, _ := setupTestHandler()
 	ctx := context.Background()
 
 	code := "concur1"
@@ -369,9 +444,51 @@ func TestConcurrentRedirects(t *testing.T) {
 
 	wg.Wait()
 
+	if err := h.FlushClicks(ctx); err != nil {
+		t.Fatalf("FlushClicks failed: %v", err)
+	}
 	mapping, _ := repo.GetByShortCode(ctx, code)
 	if mapping.Clicks != int64(goroutines) {
 		t.Errorf("expected %d clicks, got %d", goroutines, mapping.Clicks)
+	}
+}
+
+func TestRedirectSingleflightDeduplication(t *testing.T) {
+	h, handler, repo, _ := setupTestHandler()
+	repo.getDelay = 30 * time.Millisecond
+	ctx := context.Background()
+
+	code := "sf0001"
+	_ = repo.CreateURL(ctx, code, "https://example.com/singleflight")
+
+	const callers = 25
+	var wg sync.WaitGroup
+	wg.Add(callers)
+
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/"+code, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusTemporaryRedirect {
+				t.Errorf("expected 307, got %d", rec.Code)
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if calls := repo.getCalls.Load(); calls != 1 {
+		t.Errorf("expected singleflight to deduplicate DB lookup to 1 call, got %d", calls)
+	}
+
+	if err := h.FlushClicks(ctx); err != nil {
+		t.Fatalf("FlushClicks failed: %v", err)
+	}
+	mapping, _ := repo.GetByShortCode(ctx, code)
+	if mapping.Clicks != int64(callers) {
+		t.Errorf("expected %d clicks, got %d", callers, mapping.Clicks)
 	}
 }
 

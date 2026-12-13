@@ -19,6 +19,7 @@ url_shortener.db
 # Environment variables
 .env
 .env.*
+!.env.example
 
 # IDEs and Editors
 .vscode/
@@ -38,3 +39,8 @@ Desktop.ini
 # Go binaries
 bin/
 *.exe
+
+# Benchmark artifacts & profiles
+benchmarks/results/
+benchmarks/cold_codes.txt
+*.pb.gz

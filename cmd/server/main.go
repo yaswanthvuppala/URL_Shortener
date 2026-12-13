@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -48,6 +50,13 @@ func main() {
 	repo := db.NewRepository(database.DB, database.IsPostgres)
 	appHandler := handlers.NewHandler(repo, redisCache, cfg.BaseURL, static.Files)
 
+	flusherCtx, cancelFlusher := context.WithCancel(context.Background())
+	flusherDone := make(chan struct{})
+	go func() {
+		defer close(flusherDone)
+		appHandler.StartClickFlusher(flusherCtx, 5*time.Second)
+	}()
+
 	mux := appHandler.Routes()
 	wrappedHandler := handlers.Chain(mux, handlers.CORS, handlers.Logger, handlers.Recoverer)
 
@@ -57,6 +66,25 @@ func main() {
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
+	}
+
+	var pprofServer *http.Server
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_PPROF")), "true") {
+		pprofAddr := strings.TrimSpace(os.Getenv("PPROF_ADDR"))
+		if pprofAddr == "" {
+			pprofAddr = "127.0.0.1:6060"
+		}
+		pprofServer = &http.Server{
+			Addr:              pprofAddr,
+			Handler:           http.DefaultServeMux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			log.Printf("pprof server listening on http://%s/debug/pprof/", pprofAddr)
+			if err := pprofServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("Warning: pprof server error: %v", err)
+			}
+		}()
 	}
 
 	// Channel to catch interrupt/shutdown signals
@@ -83,6 +111,15 @@ func main() {
 		if err := server.Shutdown(ctx); err != nil {
 			log.Printf("Graceful shutdown timed out, forcing server close: %v", err)
 			_ = server.Close()
+		}
+		if pprofServer != nil {
+			_ = pprofServer.Shutdown(ctx)
+		}
+
+		cancelFlusher()
+		<-flusherDone
+		if err := appHandler.FlushClicks(ctx); err != nil {
+			log.Printf("Warning: final click flush failed: %v", err)
 		}
 		log.Println("Server stopped gracefully.")
 	}
